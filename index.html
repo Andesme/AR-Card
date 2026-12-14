@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Andes — AR vizitka</title>
+<script type="importmap">
+{ "imports": {
+  "three": "./lib/three/build/three.module.js",
+  "three/addons/": "./lib/addons/",
+  "mindar": "./lib/mind-ar/dist/mindar-image-three.prod.js"
+} }
+</script>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  #ar{position:fixed;inset:0}
+  #hint{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom) + 28px);text-align:center;color:#fff;font-size:15px;
+    text-shadow:0 1px 6px rgba(0,0,0,.7);pointer-events:none;transition:opacity .4s}
+  #hint span{background:rgba(0,0,0,.45);padding:9px 16px;border-radius:999px;backdrop-filter:blur(6px)}
+  #err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:32px;text-align:center;color:#fff;background:#111;font-size:16px;line-height:1.5}
+</style>
+</head>
+<body>
+<div id="ar"></div>
+<div id="hint"><span>Kamerani vizitka kartochkasiga to'g'rilang</span></div>
+<div id="err"></div>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MindARThree } from 'mindar';
+
+const hint = document.getElementById('hint');
+const err = document.getElementById('err');
+const fail = m => { err.style.display='flex'; err.textContent=m; };
+
+/* ---------- hologram material ---------- */
+const holoMat = (color=0x54e6ff, scanAmt=1) => new THREE.ShaderMaterial({
+  transparent:true, depthWrite:false, side:THREE.DoubleSide, blending:THREE.AdditiveBlending,
+  uniforms:{ uTime:{value:0}, uColor:{value:new THREE.Color(color)}, uScan:{value:scanAmt} },
+  vertexShader:`
+    varying vec3 vN; varying vec3 vV; varying vec3 vW;
+    void main(){
+      vec4 wp = modelMatrix*vec4(position,1.0);
+      vW = position;
+      vN = normalize(normalMatrix*normal);
+      vec4 mv = viewMatrix*wp;
+      vV = normalize(-mv.xyz);
+      gl_Position = projectionMatrix*mv;
+    }`,
+  fragmentShader:`
+    uniform float uTime; uniform vec3 uColor; uniform float uScan;
+    varying vec3 vN; varying vec3 vV; varying vec3 vW;
+    void main(){
+      float fres = pow(1.0-abs(dot(normalize(vN),normalize(vV))),2.0);
+      float scan = mix(1.0, 0.55+0.45*sin(vW.y*160.0 - uTime*5.0), uScan);
+      float sweep = smoothstep(0.0,0.06,abs(fract(vW.y*2.2 - uTime*0.4)-0.5)) ;
+      float flick = 0.92+0.08*sin(uTime*37.0)*sin(uTime*11.0);
+      float a = (0.18 + fres*0.9)*scan*flick + (1.0-sweep)*0.35;
+      vec3 c = uColor*(0.7+fres*1.2) + vec3(0.6,0.9,1.0)*(1.0-sweep)*0.6;
+      gl_FragColor = vec4(c, clamp(a*mix(0.45,1.0,uScan),0.0,1.0));
+    }`
+});
+
+/* ---------- procedural character (fallback when no character.glb) ---------- */
+function buildCharacter(mat){
+  const g = new THREE.Group();
+  const add = (geo,x,y,z)=>{ const m=new THREE.Mesh(geo,mat); m.position.set(x,y,z); g.add(m); return m; };
+  add(new THREE.SphereGeometry(0.075,32,24), 0,0.34,0);                         // head
+  add(new THREE.CapsuleGeometry(0.075,0.12,8,20), 0,0.20,0);                    // body
+  const armL=add(new THREE.CapsuleGeometry(0.026,0.11,6,12),-0.115,0.215,0); armL.rotation.z= 0.5;
+  const armR=add(new THREE.CapsuleGeometry(0.026,0.11,6,12), 0.115,0.235,0); armR.rotation.z=-1.1;
+  add(new THREE.CapsuleGeometry(0.03,0.09,6,12),-0.04,0.065,0);
+  add(new THREE.CapsuleGeometry(0.03,0.09,6,12), 0.04,0.065,0);
+  add(new THREE.BoxGeometry(0.19,0.012,0.09), 0,0.275,0.0).rotation.z=0.0;       // belt/visor bar echoing the logo
+  g.userData.armR = armR;
+  return g;
+}
+
+(async()=>{
+  const mindar = new MindARThree({
+    container: document.getElementById('ar'),
+    imageTargetSrc: './card.mind',
+    filterMinCF: 0.0008, filterBeta: 800,
+    uiLoading:'yes', uiScanning:'no', uiError:'yes'
+  });
+  const { renderer, scene, camera } = mindar;
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+  const anchor = mindar.addAnchor(0);
+
+  const mat = holoMat();
+  const holo = new THREE.Group();          // upright frame: +Y = out of the card
+  anchor.group.add(holo);
+  holo.rotation.x = Math.PI/2;             // card normal is +Z -> +Y points out of the card
+  holo.position.set(0.0, -0.02, 0.01);
+
+  const lean = new THREE.Group();          // lean toward the card's top edge so it reads from a top-down view
+  lean.rotation.x = -0.45;                 // ~26 deg tilt
+  lean.position.y = 0.02;
+  holo.add(lean);
+  const spin = new THREE.Group(); lean.add(spin);
+  const scale = 1.0;                       // 1 = card width
+  let model;
+  try {
+    const gltf = await new GLTFLoader().loadAsync('./character.glb');
+    model = gltf.scene;
+    model.traverse(o=>{ if(o.isMesh) o.material = mat; });
+    const box = new THREE.Box3().setFromObject(model); const size = box.getSize(new THREE.Vector3());
+    const k = 0.62/Math.max(size.y,1e-3);   // ~half a card width tall
+    model.scale.setScalar(k);
+    box.setFromObject(model); model.position.y -= box.min.y; model.position.x -= (box.min.x+box.max.x)/2; model.position.z -= (box.min.z+box.max.z)/2;
+  } catch(e){
+    model = buildCharacter(mat);
+    model.scale.setScalar(1.6);
+  }
+  spin.add(model);
+
+  // base rings + beam
+  const ringMat = holoMat(0x54e6ff, 0.0);
+  const r1 = new THREE.Mesh(new THREE.RingGeometry(0.17,0.18,64), ringMat); r1.rotation.x=-Math.PI/2; r1.position.y=0.002; holo.add(r1);
+  const r2 = new THREE.Mesh(new THREE.RingGeometry(0.25,0.256,64), ringMat); r2.rotation.x=-Math.PI/2; r2.position.y=0.002; holo.add(r2);
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.17,0.17,0.62,48,1,true), holoMat(0x2aa8ff, 0.0)); beam.position.y=0.31; holo.add(beam);
+
+  anchor.onTargetFound = ()=>{ hint.style.opacity=0; };
+  anchor.onTargetLost  = ()=>{ hint.style.opacity=1; };
+
+  try { await mindar.start(); } catch(e){ fail("Kameraga ruxsat berilmadi yoki kamera topilmadi. Sahifani HTTPS orqali oching va kamera ruxsatini yoqing."); console.error(e); return; }
+
+  const clock = new THREE.Clock();
+  renderer.setAnimationLoop(()=>{
+    const t = clock.getElapsedTime();
+    for (const m of [mat, ringMat, beam.material]) m.uniforms.uTime.value = t;
+    spin.rotation.y = t*0.9;
+    spin.position.y = 0.03 + Math.sin(t*1.6)*0.012;
+    r1.rotation.z = t*0.6; r2.rotation.z = -t*0.4;
+    if (model.userData.armR) model.userData.armR.rotation.z = -1.1 + Math.sin(t*3)*0.35;
+    renderer.render(scene, camera);
+  });
+})();
+</script>
+</body>
+</html>
